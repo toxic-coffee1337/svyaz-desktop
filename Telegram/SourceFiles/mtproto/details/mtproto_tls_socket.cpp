@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "mtproto/details/mtproto_tls_socket.h"
+#include <QtCore/QTimer>
 
 #include "mtproto/details/mtproto_tcp_socket.h"
 #include "base/openssl_help.h"
@@ -122,6 +123,50 @@ using BigNumContext = openssl::Context;
 	};
 
 	stack.emplace_back(Scope());
+    // SVYAZ_HELLO=stock keeps upstream rules. Default and profile use Lab.
+    if (qgetenv("SVYAZ_HELLO") != QByteArray("stock")) {
+        S("\x16\x03\x01"_q);
+        OpenScope();
+        S("\x01\x00"_q);
+        OpenScope();
+        S("\x03\x03"_q);
+        Z(32);
+        S("\x20"_q);
+        R(32);
+        S("\x00\x22\x13\x01\x13\x03\x13\x02\xc0\x2b\xc0\x2f\xcc\xa9\xcc\xa8\xc0\x2c\xc0\x30\xc0\x0a\xc0\x09\xc0\x13\xc0\x14\x00\x9c\x00\x9d\x00\x2f\x00\x35\x01\x00"_q);
+        OpenScope();
+        S("\x00\x00"_q);
+        OpenScope();
+        OpenScope();
+        S("\x00"_q);
+        OpenScope();
+        D();
+        CloseScope();
+        CloseScope();
+        CloseScope();
+        S("\x00\x17\x00\x00\xff\x01\x00\x01\x00\x00\x0a\x00\x10\x00\x0e\x11\xec\x00\x1d\x00\x17\x00\x18\x00\x19\x01\x00\x01\x01\x00\x0b\x00\x02\x01\x00\x00\x23\x00\x00\x00\x10\x00\x0e\x00\x0c\x02\x68\x32\x08\x68\x74\x74\x70\x2f\x31\x2e\x31\x00\x05\x00\x05\x01\x00\x00\x00\x00\x00\x22\x00\x0a\x00\x08\x04\x03\x05\x03\x06\x03\x02\x03\x00\x12\x00\x00"_q);
+        S("\x00\x33"_q);
+        OpenScope();
+        OpenScope();
+        S("\x11\xec"_q);
+        OpenScope();
+        M();
+        K();
+        CloseScope();
+        S("\x00\x1d"_q);
+        OpenScope();
+        K();
+        CloseScope();
+        CloseScope();
+        CloseScope();
+        S("\x00\x2b\x00\x05\x04\x03\x04\x03\x03\x00\x0d\x00\x18\x00\x16\x04\x03\x05\x03\x06\x03\x08\x04\x08\x05\x08\x06\x04\x01\x05\x01\x06\x01\x02\x03\x02\x01\x00\x2d\x00\x02\x01\x01\x00\x1c\x00\x02\x40\x01\x00\x1b\x00\x03\x02\x00\x02"_q);
+        P();
+        CloseScope();
+        CloseScope();
+        CloseScope();
+        return MTP_tlsClientHello(MTP_vector<MTPTlsBlock>(Finish()));
+    }
+
 
 	S("\x16\x03\x01"_q);
 	OpenScope();
@@ -655,7 +700,34 @@ void TlsSocket::plainConnected() {
 	} else {
 		_state = State::WaitingHello;
 		_incoming = hello.digest;
-		_socket.write(hello.data);
+		
+        const auto mode = qgetenv("SVYAZ_HELLO");
+        constexpr auto kSplitAt = 6;
+        if (mode == QByteArray("stock") || mode == QByteArray("profile")
+                || hello.data.size() <= kSplitAt) {
+            _socket.write(hello.data);
+            return;
+        }
+        // Split the completed record only after the normal FakeTLS digest.
+        const auto sendFailed = [this] {
+            _state = State::Error;
+            _error.fire({});
+        };
+        if (_socket.write(hello.data.left(kSplitAt)) != kSplitAt) {
+            sendFailed();
+            return;
+        }
+        _socket.flush();
+        QTimer::singleShot(15, &_socket, [this, sendFailed,
+                tail = hello.data.mid(kSplitAt), digest = hello.digest] {
+            if (_state != State::WaitingHello || _incoming != digest
+                    || _socket.state() != QAbstractSocket::ConnectedState) {
+                return;
+            }
+            if (_socket.write(tail) != tail.size()) {
+                sendFailed();
+            }
+        });
 	}
 }
 
